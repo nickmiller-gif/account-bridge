@@ -19,15 +19,30 @@ export async function* parseSseTextStream(
       if (!trimmed.startsWith('data:')) continue;
       const data = trimmed.slice(5).trim();
       if (data === '[DONE]') return;
+      let parsed: Record<string, unknown> | null;
       try {
-        const parsed = JSON.parse(data) as Record<string, unknown>;
-        const text = extractSseDelta(parsed);
-        if (text) yield text;
+        parsed = JSON.parse(data) as Record<string, unknown> | null;
       } catch {
         // ignore malformed chunks
+        continue;
       }
+      if (!parsed || typeof parsed !== 'object') continue;
+      if (parsed.error) {
+        // The status line was already sent, so a mid-stream failure arrives as an event.
+        // Not awaited: cancelling one branch of a tee() can stay pending.
+        void reader.cancel().catch(() => undefined);
+        throw new Error(sseErrorMessage(parsed.error));
+      }
+      const text = extractSseDelta(parsed);
+      if (text) yield text;
     }
   }
+}
+
+function sseErrorMessage(error: unknown): string {
+  if (typeof error === 'string') return error;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === 'string' && message ? message : 'Stream interrupted';
 }
 
 function extractSseDelta(parsed: Record<string, unknown>): string | null {

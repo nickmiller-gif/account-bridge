@@ -81,7 +81,7 @@ Wallet-funded **streaming** responses debit on a configurable schedule:
 
 | `walletStreamDebit` | When | On debit failure |
 |---------------------|------|------------------|
-| `after_content` (**default**) | After model chunks, before `[DONE]` | **Best-effort** — bytes may already be flushed; failure is logged, stream still completes |
+| `after_content` (**default**) | After model chunks, before `[DONE]` | **Best-effort** — bytes may already be flushed; failure is logged, stream still completes. An answer that costs more than the balance takes what is left |
 | `before_stream` | Before any SSE bytes | **Strict** — returns **402** with no streamed content |
 
 Set on `mountAccountBridgeHost` (applies to gateway + host REST chat routes):
@@ -95,7 +95,9 @@ mountAccountBridgeHost({
 
 Or on `createAccountBridgeGatewayHandlers` / `mountAccountBridgeGateway` only.
 
-**Note:** `before_stream` debits an upfront token estimate (input + 500 output tokens). `after_content` debits from actual streamed length. Use idempotency keys so retries do not double-charge.
+**Note:** `before_stream` debits an upfront token estimate (input + 500 output tokens). `after_content` debits from actual streamed length. A stream that fails partway is charged for what was sent.
+
+Each model call gets its own ledger key and its own debit. `X-Idempotency-Key` is stored in the ledger key so you can trace a charge, but sending the same value again does not make the next request free: answers are not stored, so a retry runs the model again.
 
 ## Stripe optional
 

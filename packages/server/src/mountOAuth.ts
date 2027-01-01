@@ -21,6 +21,15 @@ export interface MountAccountBridgeOAuthOptions {
   basePath?: string;
 }
 
+const STATE_COOKIE_PREFIX = 'ab_oauth_';
+const STATE_COOKIE_MAX_AGE_SECONDS = 600;
+
+function hasStateCookie(cookieHeader: string | undefined, state: string): boolean {
+  return (cookieHeader ?? '')
+    .split(';')
+    .some((part) => part.trim() === `${STATE_COOKIE_PREFIX}${state}=1`);
+}
+
 export function mountAccountBridgeOAuth(options: MountAccountBridgeOAuthOptions): void {
   const providerMap = options.providerMap ?? { google: 'gemini', microsoft: 'microsoft_copilot' };
   const handlers = createOAuthRouteHandlers({
@@ -47,7 +56,14 @@ export function mountAccountBridgeOAuth(options: MountAccountBridgeOAuthOptions)
     }
     const provider = String(req.params.provider);
     try {
-      const { redirectUrl } = await handlers.handleStart(provider, userId);
+      const { redirectUrl, state } = await handlers.handleStart(provider, userId);
+      const redirectUri = provider === 'google' ? options.google?.redirectUri : options.microsoft?.redirectUri;
+      res.append(
+        'Set-Cookie',
+        `${STATE_COOKIE_PREFIX}${state}=1; Path=/; HttpOnly; SameSite=Lax; Max-Age=${STATE_COOKIE_MAX_AGE_SECONDS}${
+          redirectUri?.startsWith('https:') ? '; Secure' : ''
+        }`,
+      );
       res.redirect(redirectUrl);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'OAuth start failed' });
@@ -60,6 +76,15 @@ export function mountAccountBridgeOAuth(options: MountAccountBridgeOAuthOptions)
       for (const [key, value] of Object.entries(req.query)) {
         if (typeof value === 'string') params.set(key, value);
       }
+      // The browser that finishes the sign-in must be the one that started it.
+      // Otherwise someone could send another person their own start link and have
+      // that person's Google or Microsoft access saved to the sender's account.
+      const state = params.get('state') ?? '';
+      if (!/^[0-9a-f]{32}$/.test(state) || !hasStateCookie(req.headers.cookie, state)) {
+        res.status(400).json({ error: 'This sign-in was not started in this browser. Start it again.' });
+        return;
+      }
+      res.append('Set-Cookie', `${STATE_COOKIE_PREFIX}${state}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
       await handlers.handleCallback(params);
       if (options.successRedirect) {
         res.redirect(options.successRedirect);

@@ -16,7 +16,7 @@ import {
   NotConnectedError,
   resolveFundingSource,
 } from '@account-bridge/core';
-import { estimatePromptMicrocredits, resolveWalletDebitPricing, debitWalletForStream, estimateStreamPreDebitUsage, logPostStreamDebitFailure, type WalletPricingLoader, type WalletStreamDebitTiming } from '@account-bridge/billing';
+import { createWalletRequestKey, estimatePromptMicrocredits, resolveWalletDebitPricing, debitWalletForStream, estimateStreamPreDebitUsage, logPostStreamDebitFailure, type WalletPricingLoader, type WalletStreamDebitTiming } from '@account-bridge/billing';
 
 export interface GatewayRequest extends IncomingMessage {
   body?: unknown;
@@ -88,10 +88,13 @@ function openAiError(res: ServerResponse, status: number, message: string, type 
   sendJson(res, status, { error: { message, type } });
 }
 
-function idempotencyKey(req: GatewayRequest): string {
-  const header = req.headers[IDEMPOTENCY_HEADER];
-  if (typeof header === 'string' && header.trim()) return header.trim();
-  return `gw_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+/**
+ * End a stream that failed after its headers were sent. The status line is gone,
+ * so the error travels as the last event and `[DONE]` is left out.
+ */
+function endFailedStream(res: ServerResponse): void {
+  res.write(`data: ${JSON.stringify({ error: { message: 'Stream interrupted', type: 'server_error' } })}\n\n`);
+  res.end();
 }
 
 export function createAccountBridgeGatewayHandlers(options: AccountBridgeGatewayOptions) {
@@ -194,7 +197,7 @@ export function createAccountBridgeGatewayHandlers(options: AccountBridgeGateway
     }
 
     if (req.method === 'POST' && matchPath(pathname, '/v1/chat/completions') && userId) {
-      const reqIdempotency = idempotencyKey(req);
+      const reqIdempotency = createWalletRequestKey(req.headers[IDEMPOTENCY_HEADER]);
       try {
         const body = (await readJsonBody(req)) as {
           model?: string;
@@ -276,38 +279,43 @@ export function createAccountBridgeGatewayHandlers(options: AccountBridgeGateway
           const id = `chatcmpl-${Date.now()}`;
           const model = body.model ?? 'account-bridge';
           let outputChars = 0;
-          for await (const delta of client.stream(messages, chatOptions)) {
-            outputChars += delta.length;
-            const chunk = {
-              id,
-              object: 'chat.completion.chunk',
-              model,
-              choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
-            };
-            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-          }
-
-          if (source === 'wallet' && options.wallet) {
-            const inputTokens = Math.ceil(inputChars / 4);
-            const outputTokens = Math.ceil(outputChars / 4);
-            await debitWalletForStream(
-              streamTiming,
-              'after_content',
-              {
-                wallet: options.wallet,
-                userId,
-                appId,
-                idempotencyKey: reqIdempotency,
-                pricing: streamPricing,
-                usage: {
-                  inputTokens,
-                  outputTokens,
-                  model: body.model,
-                  providerId,
+          let finished = false;
+          try {
+            for await (const delta of client.stream(messages, chatOptions)) {
+              outputChars += delta.length;
+              const chunk = {
+                id,
+                object: 'chat.completion.chunk',
+                model,
+                choices: [{ index: 0, delta: { content: delta }, finish_reason: null }],
+              };
+              res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            }
+            finished = true;
+          } finally {
+            // Also charge for what was sent before a provider error.
+            if (source === 'wallet' && options.wallet && (finished || outputChars > 0)) {
+              const inputTokens = Math.ceil(inputChars / 4);
+              const outputTokens = Math.ceil(outputChars / 4);
+              await debitWalletForStream(
+                streamTiming,
+                'after_content',
+                {
+                  wallet: options.wallet,
+                  userId,
+                  appId,
+                  idempotencyKey: reqIdempotency,
+                  pricing: streamPricing,
+                  usage: {
+                    inputTokens,
+                    outputTokens,
+                    model: body.model,
+                    providerId,
+                  },
                 },
-              },
-              logPostStreamDebitFailure,
-            );
+                logPostStreamDebitFailure,
+              );
+            }
           }
 
           res.write('data: [DONE]\n\n');
@@ -343,7 +351,9 @@ export function createAccountBridgeGatewayHandlers(options: AccountBridgeGateway
           },
         });
       } catch (err) {
-        if (err instanceof ConsumerFundingRequiredError) {
+        if (res.headersSent) {
+          endFailedStream(res);
+        } else if (err instanceof ConsumerFundingRequiredError) {
           sendJson(res, 402, {
             error: {
               message: err.message,

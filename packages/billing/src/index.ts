@@ -3,6 +3,7 @@ export {
   estimatePromptMicrocredits,
   estimateUsageMicrocredits,
 } from './pricing.js';
+export { createWalletRequestKey } from './walletRequestKey.js';
 export { memoryWalletStore } from './memoryWallet.js';
 export { sqlWalletStore, WALLET_SQL_MIGRATION, loadSqlWalletPricing, type SqlWalletStoreOptions } from './sqlWallet.js';
 export {

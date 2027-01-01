@@ -8,7 +8,7 @@ import {
   ConsumerFundingRequiredError,
   resolveFundingSource,
 } from '@account-bridge/core';
-import { estimatePromptMicrocredits, resolveWalletDebitPricing, debitWalletForStream, estimateStreamPreDebitUsage, logPostStreamDebitFailure, type WalletPricingLoader, type WalletStreamDebitTiming } from '@account-bridge/billing';
+import { createWalletRequestKey, estimatePromptMicrocredits, resolveWalletDebitPricing, debitWalletForStream, estimateStreamPreDebitUsage, logPostStreamDebitFailure, type WalletPricingLoader, type WalletStreamDebitTiming } from '@account-bridge/billing';
 
 import { computeFundingStatus } from './fundingStatus.js';
 
@@ -234,8 +234,7 @@ export function mountAccountBridgeHostRoutes(options: MountHostRoutesOptions): v
         res.status(400).json({ error: 'message required' });
         return;
       }
-      const reqIdempotency =
-        String(req.headers['x-idempotency-key'] ?? '') || `chat_${Date.now()}`;
+      const reqIdempotency = createWalletRequestKey(req.headers['x-idempotency-key']);
       const funding = await resolveChatClient(ctx, provider, 1);
       const { client, providerId, source } = funding;
       if (stream && client.stream) {
@@ -257,23 +256,35 @@ export function mountAccountBridgeHostRoutes(options: MountHostRoutesOptions): v
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.flushHeaders();
-        for await (const chunk of client.stream([{ role: 'user', content: message }])) {
-          res.write(`data: ${JSON.stringify({ chunk, provider: providerId })}\n\n`);
-        }
-        if (source === 'wallet' && options.wallet && options.appId) {
-          await debitWalletForStream(
-            options.walletStreamDebit,
-            'after_content',
-            {
-              wallet: options.wallet,
-              userId: ctx.userId,
-              appId: options.appId,
-              idempotencyKey: reqIdempotency,
-              pricing: streamPricing,
-              usage: { inputTokens: Math.ceil(message.length / 4), providerId },
-            },
-            logPostStreamDebitFailure,
-          );
+        let outputChars = 0;
+        let finished = false;
+        try {
+          for await (const chunk of client.stream([{ role: 'user', content: message }])) {
+            outputChars += chunk.length;
+            res.write(`data: ${JSON.stringify({ chunk, provider: providerId })}\n\n`);
+          }
+          finished = true;
+        } finally {
+          // Also charge for what was sent before a provider error.
+          if (source === 'wallet' && options.wallet && options.appId && (finished || outputChars > 0)) {
+            await debitWalletForStream(
+              options.walletStreamDebit,
+              'after_content',
+              {
+                wallet: options.wallet,
+                userId: ctx.userId,
+                appId: options.appId,
+                idempotencyKey: reqIdempotency,
+                pricing: streamPricing,
+                usage: {
+                  inputTokens: Math.ceil(message.length / 4),
+                  outputTokens: Math.ceil(outputChars / 4),
+                  providerId,
+                },
+              },
+              logPostStreamDebitFailure,
+            );
+          }
         }
         res.write('data: [DONE]\n\n');
         res.end();
@@ -295,6 +306,12 @@ export function mountAccountBridgeHostRoutes(options: MountHostRoutesOptions): v
       }
       res.json({ content: result.content, model: result.model, provider: providerId, funding: source });
     } catch (err) {
+      if (res.headersSent) {
+        // The status line is already sent, so report the failure as the last event.
+        res.write(`data: ${JSON.stringify({ error: 'Stream interrupted' })}\n\n`);
+        res.end();
+        return;
+      }
       if (err instanceof ConsumerFundingRequiredError) {
         res.status(402).json({ error: err.message, code: 'insufficient_credits' });
         return;
@@ -335,8 +352,7 @@ export function mountAccountBridgeHostRoutes(options: MountHostRoutesOptions): v
             content: m.content,
           })),
       ];
-      const reqIdempotency =
-        String(req.headers['x-idempotency-key'] ?? '') || `copilot_${Date.now()}`;
+      const reqIdempotency = createWalletRequestKey(req.headers['x-idempotency-key']);
       const funding = await resolveChatClient(ctx, provider, chatMessages.length);
       const { client, providerId, source } = funding;
       if (stream && client.stream) {
@@ -359,23 +375,35 @@ export function mountAccountBridgeHostRoutes(options: MountHostRoutesOptions): v
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.flushHeaders();
-        for await (const chunk of client.stream(chatMessages)) {
-          res.write(`data: ${JSON.stringify({ chunk, provider: providerId })}\n\n`);
-        }
-        if (source === 'wallet' && options.wallet && options.appId) {
-          await debitWalletForStream(
-            options.walletStreamDebit,
-            'after_content',
-            {
-              wallet: options.wallet,
-              userId: ctx.userId,
-              appId: options.appId,
-              idempotencyKey: reqIdempotency,
-              pricing: streamPricing,
-              usage: { inputTokens: Math.ceil(chars / 4), providerId },
-            },
-            logPostStreamDebitFailure,
-          );
+        let outputChars = 0;
+        let finished = false;
+        try {
+          for await (const chunk of client.stream(chatMessages)) {
+            outputChars += chunk.length;
+            res.write(`data: ${JSON.stringify({ chunk, provider: providerId })}\n\n`);
+          }
+          finished = true;
+        } finally {
+          // Also charge for what was sent before a provider error.
+          if (source === 'wallet' && options.wallet && options.appId && (finished || outputChars > 0)) {
+            await debitWalletForStream(
+              options.walletStreamDebit,
+              'after_content',
+              {
+                wallet: options.wallet,
+                userId: ctx.userId,
+                appId: options.appId,
+                idempotencyKey: reqIdempotency,
+                pricing: streamPricing,
+                usage: {
+                  inputTokens: Math.ceil(chars / 4),
+                  outputTokens: Math.ceil(outputChars / 4),
+                  providerId,
+                },
+              },
+              logPostStreamDebitFailure,
+            );
+          }
         }
         res.write('data: [DONE]\n\n');
         res.end();
@@ -397,6 +425,12 @@ export function mountAccountBridgeHostRoutes(options: MountHostRoutesOptions): v
       }
       res.json({ content: result.content, model: result.model, provider: providerId, funding: source });
     } catch (err) {
+      if (res.headersSent) {
+        // The status line is already sent, so report the failure as the last event.
+        res.write(`data: ${JSON.stringify({ error: 'Stream interrupted' })}\n\n`);
+        res.end();
+        return;
+      }
       if (err instanceof ConsumerFundingRequiredError) {
         res.status(402).json({ error: err.message, code: 'insufficient_credits' });
         return;

@@ -95,7 +95,9 @@ mountAccountBridgeHost({
 
 Or on `createAccountBridgeGatewayHandlers` / `mountAccountBridgeGateway` only.
 
-**Note:** `before_stream` debits an upfront token estimate (input + 500 output tokens). `after_content` debits from actual streamed length. Use idempotency keys so retries do not double-charge.
+**Note:** `before_stream` debits an upfront token estimate (input + 500 output tokens). `after_content` debits from actual streamed length. A stream that fails partway is charged for what was sent.
+
+Every request that reaches the model is charged once. `X-Idempotency-Key` is stored in the ledger key so you can trace a charge, but sending the same value again does not make the next request free: answers are not stored, so a retry runs the model again.
 
 ## Stripe optional
 

@@ -29,7 +29,8 @@ export async function* parseSseTextStream(
       if (!parsed || typeof parsed !== 'object') continue;
       if (parsed.error) {
         // The status line was already sent, so a mid-stream failure arrives as an event.
-        await reader.cancel().catch(() => undefined);
+        // Not awaited: cancelling one branch of a tee() can stay pending.
+        void reader.cancel().catch(() => undefined);
         throw new Error(sseErrorMessage(parsed.error));
       }
       const text = extractSseDelta(parsed);

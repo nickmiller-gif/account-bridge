@@ -26,9 +26,10 @@ async function listen(app: express.Express): Promise<string> {
 }
 
 /** Host app whose model returns 40,000 characters, or fails halfway through a stream. */
-async function walletHost(options: { failMidStream?: boolean } = {}) {
+async function walletHost(options: { failMidStream?: boolean; balance?: number } = {}) {
   const wallet = memoryWalletStore();
-  for (const user of ['alice', 'bob']) wallet.seed(user, APP_ID, START_BALANCE);
+  const balance = options.balance ?? START_BALANCE;
+  for (const user of ['alice', 'bob']) wallet.seed(user, APP_ID, balance);
   const client = {
     async complete() {
       return { content: 'ok', model: 'm', usage: { inputTokens: 1000, outputTokens: 1000 } };
@@ -69,7 +70,7 @@ async function walletHost(options: { failMidStream?: boolean } = {}) {
         body: JSON.stringify(body),
       }),
     spent: async (user = 'alice') =>
-      START_BALANCE - (await wallet.getBalance(user, APP_ID)).balanceMicrocredits,
+      balance - (await wallet.getBalance(user, APP_ID)).balanceMicrocredits,
   };
 }
 
@@ -103,6 +104,14 @@ describe.each(ROUTES)('wallet charges on %s', (path, body) => {
     expect(text).toContain('[DONE]');
     // 10,000 output tokens at 150 per 1,000, plus one rounded-up input unit.
     expect(await host.spent()).toBe(1501);
+  });
+
+  it('takes the rest of the balance when the answer costs more, then refuses', async () => {
+    const host = await walletHost({ balance: 1000 });
+    const first = await host.post(path, { ...body, stream: true });
+    expect(await first.text()).toContain('[DONE]');
+    expect(await host.spent()).toBe(1000);
+    expect((await host.post(path, { ...body, stream: true })).status).toBe(402);
   });
 
   it('ends a stream the provider breaks, and charges for what was sent', async () => {
